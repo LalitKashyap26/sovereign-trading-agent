@@ -2,12 +2,17 @@ import re
 from typing import Dict, List
 import feedparser
 import httpx
-from bs4 import BeautifulSoup
 
 NET_FEEDS = [
     "https://www.moneycontrol.com/rss/marketreports.xml",
     "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms",
     "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms",
+]
+
+YF_SCREENER_URLS = [
+    "https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved?formatted=false&scrIds=day_gainers&count=15&region=IN&lang=en-IN",
+    "https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved?formatted=false&scrIds=day_losers&count=15&region=IN&lang=en-IN",
+    "https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved?formatted=false&scrIds=most_actives&count=15&region=IN&lang=en-IN",
 ]
 
 BULL_WORDS = {
@@ -19,20 +24,11 @@ BEAR_WORDS = {
     "sell", "downgrade", "loss", "weak", "pressure", "cut", "down",
 }
 
-# Sirf non-ticker common abbreviations filter karne ke liye (fixed stock/index list nahi)
-STOP_TOKENS = {
-    "THE", "AND", "FOR", "WITH", "FROM", "INTO", "OVER", "AFTER", "amid",
-    "NSE", "BSE", "IPO", "FII", "DII", "RBI", "US", "UK", "EU", "Q1", "Q2",
-    "Q3", "Q4", "FY25", "FY26", "FY27", "CEO", "CFO", "ETF", "API", "AI",
-    "TOP", "BIG", "NEW", "ALL", "LIVE", "NEWS", "STOCK", "STOCKS", "MARKET",
-    "MARKETS", "SHARE", "SHARES", "INDEX", "INDICES", "CALL", "PUT",
-}
-
-BENCHMARK_INDEX_ALIASES = {
-    "NIFTY": "Nifty Index",
-    "BANKNIFTY": "Bank Nifty Index",
-    "SENSEX": "Sensex Index",
-}
+BENCHMARK_INDICES = [
+    ("NIFTY", "Nifty 50"),
+    ("BANKNIFTY", "Bank Nifty"),
+    ("SENSEX", "BSE Sensex"),
+]
 
 
 def score_text_sentiment(text: str) -> float:
@@ -47,81 +43,102 @@ def score_text_sentiment(text: str) -> float:
     return max(-1.0, min(1.0, (pos - neg) / total))
 
 
-def extract_dynamic_symbols(headline: str) -> List[str]:
-    """Dynamically extracts uppercase ticker-like tokens from net headlines."""
-    candidates = re.findall(r"\b[A-Z]{2,12}\b", headline)
-    found: List[str] = []
-    for tok in candidates:
-        if tok not in STOP_TOKENS and tok not in found:
-            found.append(tok)
-    return found
+async def _fetch_real_market_movers() -> List[Dict]:
+    """Fetches real Indian top gainers/losers/actives dynamically without hardcoding."""
+    movers: Dict[str, Dict] = {}
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    async with httpx.AsyncClient(timeout=6.0, headers=headers) as client:
+        for url in YF_SCREENER_URLS:
+            try:
+                r = await client.get(url)
+                if r.status_code != 200:
+                    continue
+                data = r.json()
+                results = data.get("finance", {}).get("result", [])
+                if not results:
+                    continue
+                for q in results[0].get("quotes", []):
+                    raw_sym = q.get("symbol", "")
+                    if not (raw_sym.endswith(".NS") or raw_sym.endswith(".BO")):
+                        continue
+                    clean_sym = raw_sym.split(".")[0].upper()
+                    price = q.get("regularMarketPrice")
+                    chg = q.get("regularMarketChangePercent")
+                    name = q.get("shortName") or q.get("longName") or clean_sym
+                    if price and float(price) > 0:
+                        movers[clean_sym] = {
+                            "symbol": clean_sym,
+                            "name": name,
+                            "asset_type": "stock",
+                            "live_ltp": round(float(price), 2),
+                            "live_chg": round(float(chg or 0.0), 2),
+                        }
+            except Exception:
+                continue
+
+    # Sort by biggest absolute % move today (top movers like Groww)
+    ranked = sorted(movers.values(), key=lambda x: abs(x["live_chg"]), reverse=True)
+    return ranked[:9]
 
 
 async def discover_dynamic_market_items() -> List[Dict]:
-    """Dynamically discovers symbols & sentiment directly from live net feeds."""
+    """Combines real market movers + benchmark indices + live net news sentiment."""
     discovered_news: List[str] = []
-    symbol_scores: Dict[str, List[float]] = {}
-
     for url in NET_FEEDS:
         try:
             feed = feedparser.parse(url)
-            for entry in feed.entries[:30]:
+            for entry in feed.entries[:25]:
                 title = getattr(entry, "title", "").strip()
-                if not title:
-                    continue
-                discovered_news.append(title)
-                s = score_text_sentiment(title)
-                for sym in extract_dynamic_symbols(title):
-                    symbol_scores.setdefault(sym, []).append(s)
+                if title:
+                    discovered_news.append(title)
         except Exception:
             continue
 
-    if len(discovered_news) < 5:
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                r = await client.get("https://www.moneycontrol.com/news/business/markets/")
-                if r.status_code == 200:
-                    soup = BeautifulSoup(r.text, "html.parser")
-                    for h in soup.select("h2, h3")[:20]:
-                        txt = h.get_text(" ", strip=True)
-                        if len(txt) > 15:
-                            discovered_news.append(txt)
-                            s = score_text_sentiment(txt)
-                            for sym in extract_dynamic_symbols(txt):
-                                symbol_scores.setdefault(sym, []).append(s)
-        except Exception:
-            pass
-
-    # Agar net feed temporarily down ho toh kam se kam benchmark indices ko net-mode placeholder dein
-    for idx_sym in BENCHMARK_INDEX_ALIASES:
-        symbol_scores.setdefault(idx_sym, [0.0])
-
-    # Sort symbols by how frequently they appeared on the net, keeping top dynamic ones
-    ranked_symbols = sorted(
-        symbol_scores.items(),
-        key=lambda kv: (len(kv[1]), abs(sum(kv[1]))),
-        reverse=True,
-    )
-
     items: List[Dict] = []
-    for sym, scores in ranked_symbols[:10]:
-        is_index = sym in BENCHMARK_INDEX_ALIASES or "NIFTY" in sym or "SENSEX" in sym
-        asset_type = "index" if is_index else "stock"
-        name = BENCHMARK_INDEX_ALIASES.get(sym, f"{sym} (Net Discovered)")
-        avg_sent = sum(scores) / max(1, len(scores))
-        matched_headlines = [h for h in discovered_news if sym.lower() in h.lower()]
-        if not matched_headlines:
-            matched_headlines = (
-                discovered_news[:2]
-                if discovered_news
-                else [f"Awaiting live net headlines for {sym}"]
-            )
+
+    # 1. Benchmark Indices
+    for sym, name in BENCHMARK_INDICES:
+        matched = [h for h in discovered_news if sym.lower() in h.lower()]
+        sent = (
+            sum(score_text_sentiment(h) for h in matched) / len(matched)
+            if matched
+            else 0.0
+        )
         items.append({
             "symbol": sym,
             "name": name,
-            "asset_type": asset_type,
-            "news_sentiment": round(avg_sent, 3),
-            "headlines": matched_headlines[:2],
+            "asset_type": "index",
+            "news_sentiment": round(sent, 3),
+            "headlines": (matched or discovered_news[:2] or [f"Live index tracking for {sym}"])[:2],
+        })
+
+    # 2. Real Dynamic Top Movers
+    real_stocks = await _fetch_real_market_movers()
+    for st in real_stocks:
+        sym = st["symbol"]
+        name_first = st["name"].split()[0].lower()
+        matched = [
+            h for h in discovered_news
+            if sym.lower() in h.lower() or (len(name_first) > 3 and name_first in h.lower())
+        ]
+        sent = (
+            sum(score_text_sentiment(h) for h in matched) / len(matched)
+            if matched
+            else (0.25 if st["live_chg"] > 0 else (-0.25 if st["live_chg"] < 0 else 0.0))
+        )
+        items.append({
+            "symbol": sym,
+            "name": st["name"],
+            "asset_type": "stock",
+            "live_ltp": st["live_ltp"],
+            "live_chg": st["live_chg"],
+            "news_sentiment": round(sent, 3),
+            "headlines": (
+                matched
+                or discovered_news[:2]
+                or [f"{st['name']} moved {st['live_chg']:+.2f}% in live market"]
+            )[:2],
         })
 
     return items
