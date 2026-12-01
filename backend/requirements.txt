@@ -1,0 +1,12 @@
+fastapi
+uvicorn[standard]
+motor
+pydantic
+pydantic-settings
+httpx
+beautifulsoup4
+feedparser
+numpy
+scikit-learn
+apscheduler
+python-dotenv
