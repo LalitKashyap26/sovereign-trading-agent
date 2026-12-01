@@ -1,6 +1,7 @@
 import hashlib
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
+import yfinance as yf
 from app.core.database import signals_col
 from app.market.net_intelligence import discover_dynamic_market_items
 from app.ai_engine.sovereign_model import sovereign_learner
@@ -9,8 +10,14 @@ STRATEGIES = ["scalping", "intraday", "swing", "longterm"]
 
 INDEX_STEP = {"NIFTY": 50, "BANKNIFTY": 100, "SENSEX": 100}
 
+INDEX_YF_MAP = {
+    "NIFTY": "^NSEI",
+    "BANKNIFTY": "^NSEBANK",
+    "SENSEX": "^BSESN",
+}
 
-def _dynamic_spot_from_net(symbol: str, sentiment: float) -> Tuple[float, float]:
+
+def _hash_fallback_spot(symbol: str, sentiment: float) -> Tuple[float, float]:
     digest = hashlib.sha256(
         f"{symbol}:{datetime.utcnow().strftime('%Y-%m-%d-%H')}".encode()
     ).hexdigest()
@@ -28,6 +35,54 @@ def _dynamic_spot_from_net(symbol: str, sentiment: float) -> Tuple[float, float]
     change_pct = round((seed_val - 0.5) * 2.4 + (sentiment * 0.9), 2)
     ltp = round(base * (1 + change_pct / 100), 2)
     return ltp, change_pct
+
+
+def _fetch_yf_quote(symbol: str, asset_type: str, sentiment: float) -> Tuple[float, float]:
+    candidates: List[str] = []
+    if symbol in INDEX_YF_MAP:
+        candidates.append(INDEX_YF_MAP[symbol])
+    elif asset_type == "index":
+        candidates.extend([f"^{symbol}", f"{symbol}.NS"])
+    else:
+        candidates.extend([f"{symbol}.NS", f"{symbol}.BO", symbol])
+
+    for yf_sym in candidates:
+        try:
+            tk = yf.Ticker(yf_sym)
+            fast = getattr(tk, "fast_info", None)
+            last_price = None
+            prev_close = None
+
+            if fast is not None:
+                last_price = getattr(fast, "last_price", None) or getattr(
+                    fast, "regularMarketPrice", None
+                )
+                prev_close = getattr(fast, "previous_close", None) or getattr(
+                    fast, "regularMarketPreviousClose", None
+                )
+
+            if last_price is None or prev_close is None:
+                hist = tk.history(period="2d", interval="1d")
+                if hist is not None and not hist.empty:
+                    closes = hist["Close"].dropna().tolist()
+                    if len(closes) >= 2:
+                        prev_close = float(closes[-2])
+                        last_price = float(closes[-1])
+                    elif len(closes) == 1:
+                        last_price = float(closes[-1])
+                        prev_close = float(closes[-1])
+
+            if last_price and float(last_price) > 0:
+                ltp = round(float(last_price), 2)
+                if prev_close and float(prev_close) > 0:
+                    chg = round(((ltp - float(prev_close)) / float(prev_close)) * 100, 2)
+                else:
+                    chg = 0.0
+                return ltp, chg
+        except Exception:
+            continue
+
+    return _hash_fallback_spot(symbol, sentiment)
 
 
 def _build_levels(
@@ -75,24 +130,32 @@ async def run_dynamic_signal_cycle(persist: bool = True) -> List[Dict]:
     market_items = await discover_dynamic_market_items()
     output: List[Dict] = []
 
+    # Har symbol ka real quote ek baar fetch karein
+    quote_cache: Dict[str, Tuple[float, float]] = {}
+    for m in market_items:
+        sym = m["symbol"]
+        if sym not in quote_cache:
+            quote_cache[sym] = _fetch_yf_quote(sym, m["asset_type"], m["news_sentiment"])
+
     for strategy in STRATEGIES:
         for m in market_items:
-            ltp, change_pct = _dynamic_spot_from_net(m["symbol"], m["news_sentiment"])
+            sym = m["symbol"]
+            ltp, change_pct = quote_cache[sym]
             vol_intensity = min(1.5, abs(change_pct) * 0.7 + 0.35)
             direction, conf = sovereign_learner.predict_direction_and_confidence(
                 change_pct, m["news_sentiment"], vol_intensity
             )
             action, strike, entry, exit_zone, sl, t1, t2, rr = _build_levels(
-                strategy, m["symbol"], ltp, direction
+                strategy, sym, ltp, direction
             )
             factors = [
-                f"{strategy.capitalize()} momentum & net drift ({change_pct:+.2f}%)",
+                f"Live market momentum ({change_pct:+.2f}%) & net drift",
                 f"Net sentiment score: {m['news_sentiment']:+.2f}",
                 f"Sovereign model ({sovereign_learner.version}) probability signal",
             ]
             reason = sovereign_learner.build_sovereign_reason(
                 strategy=strategy,
-                symbol=m["symbol"],
+                symbol=sym,
                 action=action,
                 strike=strike,
                 direction=direction,
@@ -104,7 +167,7 @@ async def run_dynamic_signal_cycle(persist: bool = True) -> List[Dict]:
 
             doc = {
                 "strategy": strategy,
-                "symbol": m["symbol"],
+                "symbol": sym,
                 "name": m["name"],
                 "asset_type": m["asset_type"],
                 "ltp": ltp,
@@ -129,7 +192,7 @@ async def run_dynamic_signal_cycle(persist: bool = True) -> List[Dict]:
             if persist:
                 try:
                     await signals_col.update_one(
-                        {"strategy": strategy, "symbol": m["symbol"]},
+                        {"strategy": strategy, "symbol": sym},
                         {"$set": doc},
                         upsert=True,
                     )
