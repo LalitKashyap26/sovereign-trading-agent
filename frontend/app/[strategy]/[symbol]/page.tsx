@@ -1,13 +1,13 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import Navbar from "@/components/Navbar";
 import TradeSetupCard from "@/components/TradeSetupCard";
 import AiReasonCard from "@/components/AiReasonCard";
 import { getSymbolDetail, TradeSignal } from "@/lib/api";
 
-export default function SymbolDetailPage() {
+function SymbolContent() {
   const params = useParams<{ strategy: string; symbol: string }>();
   const strategy = params?.strategy || "intraday";
   const symbol = params?.symbol || "NIFTY";
@@ -42,5 +42,13 @@ export default function SymbolDetailPage() {
         )}
       </main>
     </div>
+  );
+}
+
+export default function SymbolDetailPage() {
+  return (
+    <Suspense fallback={<div className="p-8 text-sm text-slate-400">Loading symbol setup...</div>}>
+      <SymbolContent />
+    </Suspense>
   );
 }

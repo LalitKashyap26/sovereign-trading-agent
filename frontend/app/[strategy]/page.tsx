@@ -1,12 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import Navbar from "@/components/Navbar";
 import AssetCard from "@/components/AssetCard";
 import { getStrategyAssets, TradeSignal } from "@/lib/api";
 
-export default function StrategyPage() {
+function StrategyContent() {
   const params = useParams<{ strategy: string }>();
   const strategy = params?.strategy || "intraday";
   const [indices, setIndices] = useState<TradeSignal[]>([]);
@@ -62,5 +62,13 @@ export default function StrategyPage() {
         )}
       </main>
     </div>
+  );
+}
+
+export default function StrategyPage() {
+  return (
+    <Suspense fallback={<div className="p-8 text-sm text-slate-400">Loading strategy...</div>}>
+      <StrategyContent />
+    </Suspense>
   );
 }
