@@ -130,12 +130,14 @@ async def run_dynamic_signal_cycle(persist: bool = True) -> List[Dict]:
     market_items = await discover_dynamic_market_items()
     output: List[Dict] = []
 
-    # Har symbol ka real quote ek baar fetch karein
     quote_cache: Dict[str, Tuple[float, float]] = {}
     for m in market_items:
         sym = m["symbol"]
         if sym not in quote_cache:
-            quote_cache[sym] = _fetch_yf_quote(sym, m["asset_type"], m["news_sentiment"])
+            if "live_ltp" in m and "live_chg" in m:
+                quote_cache[sym] = (float(m["live_ltp"]), float(m["live_chg"]))
+            else:
+                quote_cache[sym] = _fetch_yf_quote(sym, m["asset_type"], m["news_sentiment"])
 
     for strategy in STRATEGIES:
         for m in market_items:
