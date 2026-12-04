@@ -79,6 +79,7 @@ def _build_levels(
 
 
 async def run_dynamic_signal_cycle(persist: bool = True) -> List[Dict]:
+    await sovereign_learner.sync_from_mongo_if_needed()
     market_items = await discover_dynamic_market_items()
     output: List[Dict] = []
 
