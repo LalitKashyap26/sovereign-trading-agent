@@ -5,32 +5,22 @@ from typing import Dict, List, Tuple
 import numpy as np
 from sklearn.linear_model import SGDClassifier
 from app.core.config import settings
-from app.core.database import signals_col, learning_col
+from app.core.database import signals_col, learning_col, model_state_col
 
 MODEL_PATH = os.path.join(settings.MODEL_DIR, "sovereign_sgd.pkl")
 FEATURE_DIM = 6
 
 
 class SovereignLearner:
-    """Self-learning local classifier trained on technical signs, net sentiment & daily outcomes."""
+    """Self-learning local classifier persisted both locally (.pkl) and in MongoDB."""
 
     def __init__(self) -> None:
         os.makedirs(settings.MODEL_DIR, exist_ok=True)
         self.version = "sovereign-v1"
-        self.model = self._load_or_init()
+        self.model = self._load_or_init_local()
+        self._mongo_synced = False
 
-    def _load_or_init(self) -> SGDClassifier:
-        if os.path.exists(MODEL_PATH):
-            try:
-                with open(MODEL_PATH, "rb") as f:
-                    data = pickle.load(f)
-                    clf = data.get("model")
-                    if clf is not None and getattr(clf, "n_features_in_", FEATURE_DIM) == FEATURE_DIM:
-                        self.version = data.get("version", "sovereign-v1")
-                        return clf
-            except Exception:
-                pass
-
+    def _default_classifier(self) -> SGDClassifier:
         clf = SGDClassifier(loss="log_loss", random_state=42)
         X_init = np.array([
             [0.8, 0.5, 0.4, 0.3, 0.6, 0.3],
@@ -42,12 +32,70 @@ class SovereignLearner:
         ])
         y_init = np.array([1, 0, 1, 0, 1, 0])
         clf.partial_fit(X_init, y_init, classes=np.array([0, 1]))
-        self._save(clf)
         return clf
 
-    def _save(self, clf: SGDClassifier) -> None:
+    def _load_or_init_local(self) -> SGDClassifier:
+        if os.path.exists(MODEL_PATH):
+            try:
+                with open(MODEL_PATH, "rb") as f:
+                    data = pickle.load(f)
+                    clf = data.get("model")
+                    if clf is not None and getattr(clf, "n_features_in_", FEATURE_DIM) == FEATURE_DIM:
+                        self.version = data.get("version", "sovereign-v1")
+                        return clf
+            except Exception:
+                pass
+
+        clf = self._default_classifier()
+        self._save_local(clf)
+        return clf
+
+    def _save_local(self, clf: SGDClassifier) -> None:
         with open(MODEL_PATH, "wb") as f:
             pickle.dump({"model": clf, "version": self.version}, f)
+
+    async def sync_from_mongo_if_needed(self) -> None:
+        """Restores learned weights & version from MongoDB after cold starts/redeploys."""
+        if self._mongo_synced:
+            return
+        self._mongo_synced = True
+        try:
+            doc = await model_state_col.find_one({"_id": "active_model"})
+            if not doc:
+                return
+            coef = doc.get("coef")
+            intercept = doc.get("intercept")
+            classes = doc.get("classes", [0, 1])
+            ver = doc.get("version")
+            if coef and intercept is not None:
+                clf = self._default_classifier()
+                clf.classes_ = np.array(classes, dtype=int)
+                clf.coef_ = np.array(coef, dtype=float)
+                clf.intercept_ = np.array(intercept, dtype=float)
+                self.model = clf
+                if ver:
+                    self.version = str(ver)
+                self._save_local(self.model)
+        except Exception:
+            pass
+
+    async def _save_mongo(self) -> None:
+        try:
+            await model_state_col.update_one(
+                {"_id": "active_model"},
+                {
+                    "$set": {
+                        "version": self.version,
+                        "coef": self.model.coef_.tolist(),
+                        "intercept": self.model.intercept_.tolist(),
+                        "classes": self.model.classes_.tolist(),
+                        "updated_at": datetime.utcnow().isoformat(),
+                    }
+                },
+                upsert=True,
+            )
+        except Exception:
+            pass
 
     def predict_signal_decision(
         self, features: List[float], confluence: float
@@ -60,7 +108,6 @@ class SovereignLearner:
         except Exception:
             bull_prob = 0.5 + max(-0.35, min(0.35, confluence * 0.1))
 
-        # Require clear sign alignment to avoid noisy signals in flat/choppy conditions
         if abs(confluence) < 0.85 and 0.38 <= bull_prob <= 0.62:
             return "NEUTRAL", int(max(50, min(65, round(50 + abs(confluence) * 8))))
 
@@ -101,7 +148,8 @@ class SovereignLearner:
         )
 
     async def learn_from_stored_signals(self) -> Dict:
-        """Learns daily from stored signal features & real market movement outcomes."""
+        """Learns from stored signal features & outcomes, then persists to disk and MongoDB."""
+        await self.sync_from_mongo_if_needed()
         docs = await signals_col.find({}).to_list(length=500)
         if not docs:
             return {"trained_samples": 0, "version": self.version}
@@ -117,7 +165,6 @@ class SovereignLearner:
                 chg = float(d.get("change_pct", 0.0))
                 row = [max(-2.0, min(2.0, chg)), 0.0, 0.0, 0.0, 0.0, 0.0]
 
-            # Outcome label based on actual price movement and action direction
             chg = float(d.get("change_pct", 0.0))
             action = str(d.get("action", "WAIT"))
             if "PE" in action or action == "SELL":
@@ -130,7 +177,8 @@ class SovereignLearner:
 
         self.model.partial_fit(np.array(X_batch, dtype=float), np.array(y_batch, dtype=int))
         self.version = f"sovereign-v{int(datetime.utcnow().timestamp()) % 10000}"
-        self._save(self.model)
+        self._save_local(self.model)
+        await self._save_mongo()
 
         report = {
             "timestamp": datetime.utcnow().isoformat(),
