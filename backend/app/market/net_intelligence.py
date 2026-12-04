@@ -1,7 +1,12 @@
 import re
-from typing import Dict, List
+from datetime import datetime
+from typing import Dict, List, Tuple
 import feedparser
 import httpx
+import numpy as np
+import yfinance as yf
+from bs4 import BeautifulSoup
+from app.core.database import knowledge_col
 
 NET_FEEDS = [
     "https://www.moneycontrol.com/rss/marketreports.xml",
@@ -16,19 +21,26 @@ YF_SCREENER_URLS = [
 ]
 
 BULL_WORDS = {
-    "surge", "rally", "gain", "bull", "high", "jump",
-    "breakout", "buy", "upgrade", "profit", "strong", "growth", "rise", "up",
+    "surge", "rally", "gain", "bull", "high", "jump", "breakout",
+    "buy", "upgrade", "profit", "strong", "growth", "rise", "up", "support",
 }
 BEAR_WORDS = {
-    "fall", "drop", "slump", "bear", "low", "crash",
-    "sell", "downgrade", "loss", "weak", "pressure", "cut", "down",
+    "fall", "drop", "slump", "bear", "low", "crash", "sell",
+    "downgrade", "loss", "weak", "pressure", "cut", "down", "resistance",
 }
 
 BENCHMARK_INDICES = [
-    ("NIFTY", "Nifty 50"),
-    ("BANKNIFTY", "Bank Nifty"),
-    ("SENSEX", "BSE Sensex"),
+    ("NIFTY", "Nifty 50", "^NSEI"),
+    ("BANKNIFTY", "Bank Nifty", "^NSEBANK"),
+    ("SENSEX", "BSE Sensex", "^BSESN"),
 ]
+
+# Base concepts agent already knows; unknown net terms get appended dynamically into MongoDB
+DEFAULT_CONCEPT_CUES = {
+    "liquidity": ["sweep", "stop", "hunt", "wick", "rejection", "trap", "liquidity", "volume"],
+    "demand_supply": ["demand", "supply", "zone", "base", "order", "breakout", "breakdown", "retest"],
+    "trend": ["trend", "ema", "rsi", "macd", "vwap", "momentum", "rally", "slump"],
+}
 
 
 def score_text_sentiment(text: str) -> float:
@@ -43,8 +55,208 @@ def score_text_sentiment(text: str) -> float:
     return max(-1.0, min(1.0, (pos - neg) / total))
 
 
+async def search_and_learn_net_concepts(headlines: List[str]) -> Dict[str, List[str]]:
+    """Learns unfamiliar market/trading terms from net search/articles & persists in MongoDB."""
+    learned_cues = {k: list(v) for k, v in DEFAULT_CONCEPT_CUES.items()}
+    known_words = {w for words in learned_cues.values() for w in words}
+
+    # Extract unfamiliar meaningful words from headlines
+    candidate_terms: List[str] = []
+    for h in headlines[:12]:
+        for tok in re.findall(r"\b[a-zA-Z]{5,16}\b", h.lower()):
+            if tok not in known_words and tok not in candidate_terms:
+                candidate_terms.append(tok)
+
+    # Query search snippet for top unfamiliar terms to understand context
+    headers = {"User-Agent": "Mozilla/5.0"}
+    async with httpx.AsyncClient(timeout=5.0, headers=headers) as client:
+        for term in candidate_terms[:3]:
+            try:
+                r = await client.get(
+                    "https://html.duckduckgo.com/html/",
+                    params={"q": f"{term} stock market trading technical"},
+                )
+                if r.status_code == 200:
+                    soup = BeautifulSoup(r.text, "html.parser")
+                    snippet = " ".join(
+                        a.get_text(" ", strip=True).lower()
+                        for a in soup.select(".result__snippet")[:3]
+                    )
+                    bucket = "trend"
+                    if any(k in snippet for k in ("liquidity", "wick", "stop", "sweep")):
+                        bucket = "liquidity"
+                    elif any(k in snippet for k in ("demand", "supply", "zone", "breakout", "order")):
+                        bucket = "demand_supply"
+
+                    if term not in learned_cues[bucket]:
+                        learned_cues[bucket].append(term)
+
+                    try:
+                        await knowledge_col.update_one(
+                            {"term": term},
+                            {
+                                "$set": {
+                                    "term": term,
+                                    "bucket": bucket,
+                                    "snippet": snippet[:280],
+                                    "learned_at": datetime.utcnow().isoformat(),
+                                }
+                            },
+                            upsert=True,
+                        )
+                    except Exception:
+                        pass
+            except Exception:
+                continue
+
+    # Load any previously learned terms from MongoDB
+    try:
+        saved = await knowledge_col.find({}, {"_id": 0}).to_list(length=100)
+        for doc in saved:
+            b = doc.get("bucket", "trend")
+            t = doc.get("term")
+            if b in learned_cues and t and t not in learned_cues[b]:
+                learned_cues[b].append(t)
+    except Exception:
+        pass
+
+    return learned_cues
+
+
+def analyze_technical_signs(
+    symbol: str, yf_ticker: str, fallback_ltp: float, fallback_chg: float, sentiment: float
+) -> Dict:
+    """Computes Liquidity, Demand/Supply, RSI/EMA/VWAP signs & market regime from candle data."""
+    try:
+        df = yf.download(yf_ticker, period="10d", interval="1h", progress=False)
+        if df is not None and not df.empty and len(df) >= 20:
+            if hasattr(df.columns, "nlevels") and df.columns.nlevels > 1:
+                df.columns = df.columns.get_level_values(0)
+
+            closes = df["Close"].astype(float).dropna().values
+            highs = df["High"].astype(float).dropna().values
+            lows = df["Low"].astype(float).dropna().values
+            vols = df["Volume"].astype(float).fillna(1.0).values
+
+            n = min(len(closes), len(highs), len(lows), len(vols))
+            closes, highs, lows, vols = closes[-n:], highs[-n:], lows[-n:], vols[-n:]
+
+            ltp = round(float(closes[-1]), 2)
+            prev_c = float(closes[-2]) if n >= 2 else ltp
+            chg_pct = round(((ltp - prev_c) / prev_c) * 100, 2) if prev_c else fallback_chg
+
+            # EMA 9 & EMA 21
+            ema9 = float(np.mean(closes[-9:]))
+            ema21 = float(np.mean(closes[-21:]))
+            ema_diff = round(((ema9 - ema21) / max(ema21, 1e-6)) * 100, 3)
+
+            # RSI 14
+            deltas = np.diff(closes[-15:])
+            gains = np.mean(np.maximum(deltas, 0.0))
+            losses = np.mean(np.maximum(-deltas, 0.0))
+            rs = gains / max(losses, 1e-6)
+            rsi = round(100.0 - (100.0 / (1.0 + rs)), 1)
+
+            # VWAP proxy (rolling 20 bars)
+            typical = (highs[-20:] + lows[-20:] + closes[-20:]) / 3.0
+            v_slice = np.maximum(vols[-20:], 1.0)
+            vwap = float(np.sum(typical * v_slice) / np.sum(v_slice))
+            vwap_diff = round(((ltp - vwap) / max(vwap, 1e-6)) * 100, 3)
+
+            # Liquidity sign: sweep of recent 10-bar low/high with wick/reversal
+            recent_low = float(np.min(lows[-11:-1]))
+            recent_high = float(np.max(highs[-11:-1]))
+            vol_avg = float(np.mean(vols[-20:-1])) if n > 20 else float(np.mean(vols))
+            vol_ratio = round(float(vols[-1]) / max(vol_avg, 1.0), 2)
+
+            liquidity_bias = 0.0
+            liquidity_note = "Balanced liquidity; no stop-hunt sweep"
+            if float(lows[-1]) < recent_low and ltp > recent_low and vol_ratio >= 1.2:
+                liquidity_bias = 0.75
+                liquidity_note = f"Sell-side liquidity sweep below {round(recent_low, 2)} with reclaim ({vol_ratio}x vol)"
+            elif float(highs[-1]) > recent_high and ltp < recent_high and vol_ratio >= 1.2:
+                liquidity_bias = -0.75
+                liquidity_note = f"Buy-side liquidity sweep above {round(recent_high, 2)} with rejection ({vol_ratio}x vol)"
+
+            # Demand & Supply sign: 20-bar range breakout/breakdown
+            range_high = float(np.max(highs[-21:-1]))
+            range_low = float(np.min(lows[-21:-1]))
+            ds_bias = 0.0
+            ds_note = f"Consolidating inside {round(range_low, 2)} - {round(range_high, 2)} zone"
+            if ltp > range_high:
+                ds_bias = 0.8
+                ds_note = f"Demand breakout above supply zone {round(range_high, 2)}"
+            elif ltp < range_low:
+                ds_bias = -0.8
+                ds_note = f"Supply breakdown below demand zone {round(range_low, 2)}"
+
+            # Regime classification
+            atr_pct = float(np.mean((highs[-14:] - lows[-14:]) / np.maximum(closes[-14:], 1e-6)) * 100)
+            if atr_pct >= 1.2:
+                regime = "VOLATILE_EXPANSION"
+            elif abs(ema_diff) >= 0.45:
+                regime = "TRENDING"
+            else:
+                regime = "LIQUIDITY_RANGE"
+
+            confluence = (
+                (1.0 if ema9 > ema21 else -1.0)
+                + (0.8 if ltp > vwap else -0.8)
+                + (0.7 if rsi >= 55 else (-0.7 if rsi <= 45 else 0.0))
+                + liquidity_bias
+                + ds_bias
+                + (sentiment * 0.8)
+            )
+
+            signs = [
+                f"Regime: {regime} (ATR {atr_pct:.2f}%)",
+                liquidity_note,
+                ds_note,
+                f"EMA9 vs EMA21: {'Bullish' if ema9 > ema21 else 'Bearish'} ({ema_diff:+.2f}%), RSI(14): {rsi}, VWAP diff: {vwap_diff:+.2f}%",
+            ]
+
+            return {
+                "ltp": ltp,
+                "change_pct": chg_pct,
+                "regime": regime,
+                "confluence": round(confluence, 3),
+                "features": [
+                    max(-2.0, min(2.0, chg_pct)),
+                    max(-1.0, min(1.0, sentiment)),
+                    max(-1.5, min(1.5, ema_diff)),
+                    max(-1.0, min(1.0, (rsi - 50.0) / 50.0)),
+                    max(-1.0, min(1.0, liquidity_bias + ds_bias)),
+                    max(-1.5, min(1.5, vwap_diff)),
+                ],
+                "signs": signs,
+            }
+    except Exception:
+        pass
+
+    # Fallback when candle feed is unavailable
+    fallback_conf = round(fallback_chg * 0.7 + sentiment * 1.2, 3)
+    return {
+        "ltp": fallback_ltp,
+        "change_pct": fallback_chg,
+        "regime": "LIQUIDITY_RANGE",
+        "confluence": fallback_conf,
+        "features": [
+            max(-2.0, min(2.0, fallback_chg)),
+            max(-1.0, min(1.0, sentiment)),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ],
+        "signs": [
+            "Regime: LIQUIDITY_RANGE (fallback feed)",
+            f"Net sentiment score: {sentiment:+.2f}",
+            f"Price change momentum: {fallback_chg:+.2f}%",
+        ],
+    }
+
+
 async def _fetch_real_market_movers() -> List[Dict]:
-    """Fetches real Indian top gainers/losers/actives dynamically without hardcoding."""
     movers: Dict[str, Dict] = {}
     headers = {"User-Agent": "Mozilla/5.0"}
 
@@ -70,6 +282,7 @@ async def _fetch_real_market_movers() -> List[Dict]:
                         movers[clean_sym] = {
                             "symbol": clean_sym,
                             "name": name,
+                            "yf_ticker": raw_sym,
                             "asset_type": "stock",
                             "live_ltp": round(float(price), 2),
                             "live_chg": round(float(chg or 0.0), 2),
@@ -77,13 +290,11 @@ async def _fetch_real_market_movers() -> List[Dict]:
             except Exception:
                 continue
 
-    # Sort by biggest absolute % move today (top movers like Groww)
     ranked = sorted(movers.values(), key=lambda x: abs(x["live_chg"]), reverse=True)
     return ranked[:9]
 
 
 async def discover_dynamic_market_items() -> List[Dict]:
-    """Combines real market movers + benchmark indices + live net news sentiment."""
     discovered_news: List[str] = []
     for url in NET_FEEDS:
         try:
@@ -95,10 +306,11 @@ async def discover_dynamic_market_items() -> List[Dict]:
         except Exception:
             continue
 
-    items: List[Dict] = []
+    learned_cues = await search_and_learn_net_concepts(discovered_news)
+    all_cues = {w for words in learned_cues.values() for w in words}
 
-    # 1. Benchmark Indices
-    for sym, name in BENCHMARK_INDICES:
+    items: List[Dict] = []
+    for sym, name, yf_tk in BENCHMARK_INDICES:
         matched = [h for h in discovered_news if sym.lower() in h.lower()]
         sent = (
             sum(score_text_sentiment(h) for h in matched) / len(matched)
@@ -108,12 +320,13 @@ async def discover_dynamic_market_items() -> List[Dict]:
         items.append({
             "symbol": sym,
             "name": name,
+            "yf_ticker": yf_tk,
             "asset_type": "index",
             "news_sentiment": round(sent, 3),
             "headlines": (matched or discovered_news[:2] or [f"Live index tracking for {sym}"])[:2],
+            "learned_cues_count": len(all_cues),
         })
 
-    # 2. Real Dynamic Top Movers
     real_stocks = await _fetch_real_market_movers()
     for st in real_stocks:
         sym = st["symbol"]
@@ -130,6 +343,7 @@ async def discover_dynamic_market_items() -> List[Dict]:
         items.append({
             "symbol": sym,
             "name": st["name"],
+            "yf_ticker": st["yf_ticker"],
             "asset_type": "stock",
             "live_ltp": st["live_ltp"],
             "live_chg": st["live_chg"],
@@ -139,6 +353,7 @@ async def discover_dynamic_market_items() -> List[Dict]:
                 or discovered_news[:2]
                 or [f"{st['name']} moved {st['live_chg']:+.2f}% in live market"]
             )[:2],
+            "learned_cues_count": len(all_cues),
         })
 
     return items
