@@ -87,10 +87,22 @@ async def run_dynamic_signal_cycle(persist: bool = True) -> List[Dict]:
     for m in market_items:
         sym = m["symbol"]
         if sym not in tech_cache:
-            fb_ltp = float(m["live_ltp"]) if "live_ltp" in m else _hash_fallback_spot(sym, m["news_sentiment"])[0]
-            fb_chg = float(m["live_chg"]) if "live_chg" in m else _hash_fallback_spot(sym, m["news_sentiment"])[1]
-            yf_tk = m.get("yf_ticker") or (f"^{sym}" if m["asset_type"] == "index" else f"{sym}.NS")
-            tech_cache[sym] = analyze_technical_signs(sym, yf_tk, fb_ltp, fb_chg, m["news_sentiment"])
+            fb_ltp = (
+                float(m["live_ltp"])
+                if "live_ltp" in m
+                else _hash_fallback_spot(sym, m["news_sentiment"])[0]
+            )
+            fb_chg = (
+                float(m["live_chg"])
+                if "live_chg" in m
+                else _hash_fallback_spot(sym, m["news_sentiment"])[1]
+            )
+            yf_tk = m.get("yf_ticker") or (
+                f"^{sym}" if m["asset_type"] == "index" else f"{sym}.NS"
+            )
+            tech_cache[sym] = analyze_technical_signs(
+                sym, yf_tk, fb_ltp, fb_chg, m["news_sentiment"]
+            )
 
     for strategy in STRATEGIES:
         for m in market_items:
@@ -103,15 +115,22 @@ async def run_dynamic_signal_cycle(persist: bool = True) -> List[Dict]:
             features = tech["features"]
             signs = tech["signs"]
 
+            immediate_sign = signs[1] if len(signs) > 1 else f"Move {change_pct:+.2f}%"
+            forward_sign = signs[2] if len(signs) > 2 else f"Regime {regime}"
+
             direction, conf = sovereign_learner.predict_signal_decision(features, confluence)
             action, strike, entry, exit_zone, sl, t1, t2, rr = _build_levels(
                 strategy, sym, ltp, direction
             )
 
-            factors = signs + [
+            factors = [
+                f"Immediate (Turant): {immediate_sign}",
+                f"Forward (Aage ka setup): {forward_sign}",
+            ] + signs + [
                 f"Net sentiment: {m['news_sentiment']:+.2f} | Learned terms: {m.get('learned_cues_count', 0)}",
                 f"Model {sovereign_learner.version} decision ({direction}, {conf}%)",
             ]
+
             reason = sovereign_learner.build_sovereign_reason(
                 strategy=strategy,
                 symbol=sym,
@@ -121,6 +140,8 @@ async def run_dynamic_signal_cycle(persist: bool = True) -> List[Dict]:
                 confidence=conf,
                 regime=regime,
                 confluence=confluence,
+                immediate_sign=immediate_sign,
+                forward_sign=forward_sign,
                 signs=signs,
                 headlines=m["headlines"],
             )
