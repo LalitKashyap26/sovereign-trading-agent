@@ -1,6 +1,6 @@
 import re
 from datetime import datetime
-from typing import Dict, List
+from typing import Dict, List, Optional
 import feedparser
 import httpx
 import numpy as np
@@ -41,6 +41,8 @@ DEFAULT_CONCEPT_CUES = {
     "trend": ["trend", "ema", "rsi", "macd", "vwap", "momentum", "rally", "slump"],
 }
 
+_NSE_OC_CACHE: Dict[str, Dict] = {}
+
 
 def score_text_sentiment(text: str) -> float:
     tokens = re.findall(r"[a-zA-Z]+", text.lower())
@@ -52,6 +54,64 @@ def score_text_sentiment(text: str) -> float:
     if total == 0:
         return 0.0
     return max(-1.0, min(1.0, (pos - neg) / total))
+
+
+async def fetch_nse_option_chain(index_symbol: str) -> Optional[Dict]:
+    """Fetches real spot & strike option LTPs from NSE when reachable; caches briefly."""
+    sym = index_symbol.upper()
+    if sym not in ("NIFTY", "BANKNIFTY"):
+        return None
+
+    cached = _NSE_OC_CACHE.get(sym)
+    if cached and (datetime.utcnow().timestamp() - cached.get("ts", 0)) < 25:
+        return cached
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json,text/plain,*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.nseindia.com/option-chain",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0, headers=headers, follow_redirects=True) as client:
+            await client.get("https://www.nseindia.com/option-chain")
+            resp = await client.get(
+                f"https://www.nseindia.com/api/option-chain-indices?symbol={sym}"
+            )
+            if resp.status_code != 200:
+                return None
+
+            payload = resp.json()
+            records = payload.get("records", {})
+            underlying_val = records.get("underlyingValue")
+            data_rows = records.get("data", [])
+
+            strike_ltps: Dict[str, float] = {}
+            for row in data_rows:
+                strike = row.get("strikePrice")
+                if strike is None:
+                    continue
+                s_int = int(round(float(strike)))
+                ce = row.get("CE")
+                pe = row.get("PE")
+                if ce and ce.get("lastPrice"):
+                    strike_ltps[f"{sym} {s_int} CE"] = round(float(ce["lastPrice"]), 2)
+                if pe and pe.get("lastPrice"):
+                    strike_ltps[f"{sym} {s_int} PE"] = round(float(pe["lastPrice"]), 2)
+
+            result = {
+                "ts": datetime.utcnow().timestamp(),
+                "spot": round(float(underlying_val), 2) if underlying_val else None,
+                "strikes": strike_ltps,
+            }
+            _NSE_OC_CACHE[sym] = result
+            return result
+    except Exception:
+        return cached
 
 
 async def search_and_learn_net_concepts(headlines: List[str]) -> Dict[str, List[str]]:
@@ -177,10 +237,16 @@ def _get_candles_for_signs(yf_ticker: str):
 
 
 def analyze_technical_signs(
-    symbol: str, yf_ticker: str, fallback_ltp: float, fallback_chg: float, sentiment: float
+    symbol: str,
+    yf_ticker: str,
+    fallback_ltp: float,
+    fallback_chg: float,
+    sentiment: float,
+    nse_spot_override: Optional[float] = None,
 ) -> Dict:
-    """Computes Liquidity, Demand/Supply, RSI/EMA/VWAP signs & syncs live 1m spot price."""
+    """Computes Liquidity, Demand/Supply, RSI/EMA/VWAP signs & syncs live spot price."""
     live_1m_ltp, live_1m_chg = _get_live_1m_spot(yf_ticker)
+    best_live_ltp = nse_spot_override or live_1m_ltp
     df = _get_candles_for_signs(yf_ticker)
 
     if df is not None:
@@ -193,12 +259,12 @@ def analyze_technical_signs(
             n = min(len(closes), len(highs), len(lows), len(vols))
             closes, highs, lows, vols = closes[-n:], highs[-n:], lows[-n:], vols[-n:]
 
-            if live_1m_ltp:
-                closes[-1] = live_1m_ltp
-                highs[-1] = max(highs[-1], live_1m_ltp)
-                lows[-1] = min(lows[-1], live_1m_ltp)
+            if best_live_ltp:
+                closes[-1] = best_live_ltp
+                highs[-1] = max(highs[-1], best_live_ltp)
+                lows[-1] = min(lows[-1], best_live_ltp)
 
-            ltp = round(float(live_1m_ltp or closes[-1]), 2)
+            ltp = round(float(best_live_ltp or closes[-1]), 2)
             prev_c = float(closes[-2]) if n >= 2 else ltp
             chg_pct = (
                 live_1m_chg
@@ -292,7 +358,7 @@ def analyze_technical_signs(
         except Exception:
             pass
 
-    ltp = live_1m_ltp or fallback_ltp
+    ltp = best_live_ltp or fallback_ltp
     chg_pct = live_1m_chg if live_1m_chg is not None else fallback_chg
     fallback_conf = round(chg_pct * 0.7 + sentiment * 1.2, 3)
     return {
