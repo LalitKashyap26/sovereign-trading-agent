@@ -9,11 +9,12 @@ from app.core.database import signals_col, learning_col, model_state_col
 
 MODEL_PATH = os.path.join(settings.MODEL_DIR, "sovereign_sgd.pkl")
 FEATURE_DIM = 6
-BASELINE_VERSION = "sovereign-v2"
+BASELINE_VERSION = "sovereign-v3"
+STALE_VERSIONS = {"sovereign-v1", "sovereign-v3054"}
 
 
 class SovereignLearner:
-    """Self-learning local classifier aligned with technical confluence & forward/immediate signs."""
+    """Self-learning local classifier strictly aligned with technical confluence & market signs."""
 
     def __init__(self) -> None:
         os.makedirs(settings.MODEL_DIR, exist_ok=True)
@@ -35,34 +36,37 @@ class SovereignLearner:
         clf.partial_fit(X_init, y_init, classes=np.array([0, 1]))
         return clf
 
+    def _reset_to_clean_baseline(self) -> SGDClassifier:
+        clf = self._default_classifier()
+        self.version = BASELINE_VERSION
+        self._save_local(clf)
+        return clf
+
     def _load_or_init_local(self) -> SGDClassifier:
         if os.path.exists(MODEL_PATH):
             try:
                 with open(MODEL_PATH, "rb") as f:
                     data = pickle.load(f)
                     clf = data.get("model")
-                    ver = data.get("version", "")
+                    ver = str(data.get("version", ""))
                     if (
                         clf is not None
                         and getattr(clf, "n_features_in_", FEATURE_DIM) == FEATURE_DIM
-                        and ver != "sovereign-v1"
+                        and ver not in STALE_VERSIONS
                     ):
                         self.version = ver or BASELINE_VERSION
                         return clf
             except Exception:
                 pass
 
-        clf = self._default_classifier()
-        self.version = BASELINE_VERSION
-        self._save_local(clf)
-        return clf
+        return self._reset_to_clean_baseline()
 
     def _save_local(self, clf: SGDClassifier) -> None:
         with open(MODEL_PATH, "wb") as f:
             pickle.dump({"model": clf, "version": self.version}, f)
 
     async def sync_from_mongo_if_needed(self) -> None:
-        """Restores learned weights & version from MongoDB after cold starts/redeploys."""
+        """Restores clean/learned weights & version from MongoDB after cold starts/redeploys."""
         if self._mongo_synced:
             return
         self._mongo_synced = True
@@ -73,11 +77,8 @@ class SovereignLearner:
                 return
 
             ver = str(doc.get("version", ""))
-            # Reset legacy v1 reverse-trained state once
-            if ver == "sovereign-v1":
-                self.model = self._default_classifier()
-                self.version = BASELINE_VERSION
-                self._save_local(self.model)
+            if ver in STALE_VERSIONS:
+                self.model = self._reset_to_clean_baseline()
                 await self._save_mongo()
                 return
 
@@ -117,7 +118,7 @@ class SovereignLearner:
     def predict_signal_decision(
         self, features: List[float], confluence: float
     ) -> Tuple[str, int]:
-        """Returns ('BULLISH' | 'BEARISH' | 'NEUTRAL', confidence_pct) aligned with signs."""
+        """Returns ('BULLISH' | 'BEARISH' | 'NEUTRAL', confidence_pct) strictly aligned with signs."""
         x = np.array([features[:FEATURE_DIM]], dtype=float)
         try:
             probs = self.model.predict_proba(x)[0]
@@ -125,26 +126,25 @@ class SovereignLearner:
         except Exception:
             bull_prob = 0.5 + max(-0.35, min(0.35, confluence * 0.1))
 
-        # Strong sign confluence overrides stale model drift
-        if confluence >= 1.2:
+        # Strictly align direction with positive/negative sign confluence
+        if confluence >= 0.65:
             direction = "BULLISH"
-            base_conf = max(bull_prob, 0.58)
-            conf = int(max(62, min(95, round((base_conf + min(0.22, confluence * 0.05)) * 100))))
+            base_conf = max(bull_prob, 0.56)
+            conf = int(max(60, min(95, round((base_conf + min(0.24, confluence * 0.05)) * 100))))
             return direction, conf
 
-        if confluence <= -1.2:
+        if confluence <= -0.65:
             direction = "BEARISH"
-            bear_prob = max(1.0 - bull_prob, 0.58)
-            conf = int(max(62, min(95, round((bear_prob + min(0.22, abs(confluence) * 0.05)) * 100))))
+            bear_prob = max(1.0 - bull_prob, 0.56)
+            conf = int(max(60, min(95, round((bear_prob + min(0.24, abs(confluence) * 0.05)) * 100))))
             return direction, conf
 
-        if abs(confluence) < 0.85 and 0.40 <= bull_prob <= 0.60:
-            return "NEUTRAL", int(max(50, min(65, round(50 + abs(confluence) * 8))))
+        if abs(confluence) < 0.45 and 0.42 <= bull_prob <= 0.58:
+            return "NEUTRAL", int(max(50, min(65, round(50 + abs(confluence) * 10))))
 
-        direction = "BULLISH" if (bull_prob + confluence * 0.08) >= 0.5 else "BEARISH"
+        direction = "BULLISH" if confluence >= 0 else "BEARISH"
         raw_conf = bull_prob if direction == "BULLISH" else (1.0 - bull_prob)
-        sign_boost = min(0.16, abs(confluence) * 0.04)
-        confidence = int(max(55, min(92, round((raw_conf + sign_boost) * 100))))
+        confidence = int(max(56, min(88, round((max(raw_conf, 0.54) + abs(confluence) * 0.08) * 100))))
         return direction, confidence
 
     def build_sovereign_reason(
@@ -201,7 +201,6 @@ class SovereignLearner:
             if action == "WAIT":
                 continue
 
-            # Reward aligned directional movement; penalize opposite movement
             if "PE" in action or action == "SELL":
                 label = 1 if chg <= 0 else 0
             else:
