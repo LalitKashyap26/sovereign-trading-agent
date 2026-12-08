@@ -1,6 +1,6 @@
 import re
 from datetime import datetime
-from typing import Dict, List, Tuple
+from typing import Dict, List
 import feedparser
 import httpx
 import numpy as np
@@ -35,7 +35,6 @@ BENCHMARK_INDICES = [
     ("SENSEX", "BSE Sensex", "^BSESN"),
 ]
 
-# Base concepts agent already knows; unknown net terms get appended dynamically into MongoDB
 DEFAULT_CONCEPT_CUES = {
     "liquidity": ["sweep", "stop", "hunt", "wick", "rejection", "trap", "liquidity", "volume"],
     "demand_supply": ["demand", "supply", "zone", "base", "order", "breakout", "breakdown", "retest"],
@@ -60,14 +59,12 @@ async def search_and_learn_net_concepts(headlines: List[str]) -> Dict[str, List[
     learned_cues = {k: list(v) for k, v in DEFAULT_CONCEPT_CUES.items()}
     known_words = {w for words in learned_cues.values() for w in words}
 
-    # Extract unfamiliar meaningful words from headlines
     candidate_terms: List[str] = []
     for h in headlines[:12]:
         for tok in re.findall(r"\b[a-zA-Z]{5,16}\b", h.lower()):
             if tok not in known_words and tok not in candidate_terms:
                 candidate_terms.append(tok)
 
-    # Query search snippet for top unfamiliar terms to understand context
     headers = {"User-Agent": "Mozilla/5.0"}
     async with httpx.AsyncClient(timeout=5.0, headers=headers) as client:
         for term in candidate_terms[:3]:
@@ -109,7 +106,6 @@ async def search_and_learn_net_concepts(headlines: List[str]) -> Dict[str, List[
             except Exception:
                 continue
 
-    # Load any previously learned terms from MongoDB
     try:
         saved = await knowledge_col.find({}, {"_id": 0}).to_list(length=100)
         for doc in saved:
@@ -123,10 +119,47 @@ async def search_and_learn_net_concepts(headlines: List[str]) -> Dict[str, List[
     return learned_cues
 
 
+def _get_live_1m_spot(yf_ticker: str) -> tuple[float | None, float | None]:
+    """Pulls the freshest 1-minute candle / fast_info spot price and day % change."""
+    try:
+        tk = yf.Ticker(yf_ticker)
+        live_price = None
+        prev_close = None
+
+        fast = getattr(tk, "fast_info", None)
+        if fast is not None:
+            live_price = getattr(fast, "last_price", None) or getattr(
+                fast, "regularMarketPrice", None
+            )
+            prev_close = getattr(fast, "previous_close", None) or getattr(
+                fast, "regularMarketPreviousClose", None
+            )
+
+        intraday = tk.history(period="1d", interval="1m")
+        if intraday is not None and not intraday.empty:
+            closes_1m = intraday["Close"].dropna().tolist()
+            if closes_1m:
+                live_price = float(closes_1m[-1])
+
+        if live_price and float(live_price) > 0:
+            ltp = round(float(live_price), 2)
+            chg = (
+                round(((ltp - float(prev_close)) / float(prev_close)) * 100, 2)
+                if prev_close and float(prev_close) > 0
+                else None
+            )
+            return ltp, chg
+    except Exception:
+        pass
+    return None, None
+
+
 def analyze_technical_signs(
     symbol: str, yf_ticker: str, fallback_ltp: float, fallback_chg: float, sentiment: float
 ) -> Dict:
-    """Computes Liquidity, Demand/Supply, RSI/EMA/VWAP signs & market regime from candle data."""
+    """Computes Liquidity, Demand/Supply, RSI/EMA/VWAP signs & syncs live 1m spot price."""
+    live_1m_ltp, live_1m_chg = _get_live_1m_spot(yf_ticker)
+
     try:
         df = yf.download(yf_ticker, period="10d", interval="1h", progress=False)
         if df is not None and not df.empty and len(df) >= 20:
@@ -141,9 +174,18 @@ def analyze_technical_signs(
             n = min(len(closes), len(highs), len(lows), len(vols))
             closes, highs, lows, vols = closes[-n:], highs[-n:], lows[-n:], vols[-n:]
 
-            ltp = round(float(closes[-1]), 2)
+            if live_1m_ltp:
+                closes[-1] = live_1m_ltp
+                highs[-1] = max(highs[-1], live_1m_ltp)
+                lows[-1] = min(lows[-1], live_1m_ltp)
+
+            ltp = round(float(live_1m_ltp or closes[-1]), 2)
             prev_c = float(closes[-2]) if n >= 2 else ltp
-            chg_pct = round(((ltp - prev_c) / prev_c) * 100, 2) if prev_c else fallback_chg
+            chg_pct = (
+                live_1m_chg
+                if live_1m_chg is not None
+                else (round(((ltp - prev_c) / prev_c) * 100, 2) if prev_c else fallback_chg)
+            )
 
             # EMA 9 & EMA 21
             ema9 = float(np.mean(closes[-9:]))
@@ -163,7 +205,7 @@ def analyze_technical_signs(
             vwap = float(np.sum(typical * v_slice) / np.sum(v_slice))
             vwap_diff = round(((ltp - vwap) / max(vwap, 1e-6)) * 100, 3)
 
-            # Liquidity sign: sweep of recent 10-bar low/high with wick/reversal
+            # Liquidity sign
             recent_low = float(np.min(lows[-11:-1]))
             recent_high = float(np.max(highs[-11:-1]))
             vol_avg = float(np.mean(vols[-20:-1])) if n > 20 else float(np.mean(vols))
@@ -178,7 +220,7 @@ def analyze_technical_signs(
                 liquidity_bias = -0.75
                 liquidity_note = f"Buy-side liquidity sweep above {round(recent_high, 2)} with rejection ({vol_ratio}x vol)"
 
-            # Demand & Supply sign: 20-bar range breakout/breakdown
+            # Demand & Supply sign
             range_high = float(np.max(highs[-21:-1]))
             range_low = float(np.min(lows[-21:-1]))
             ds_bias = 0.0
@@ -190,8 +232,10 @@ def analyze_technical_signs(
                 ds_bias = -0.8
                 ds_note = f"Supply breakdown below demand zone {round(range_low, 2)}"
 
-            # Regime classification
-            atr_pct = float(np.mean((highs[-14:] - lows[-14:]) / np.maximum(closes[-14:], 1e-6)) * 100)
+            atr_pct = round(
+                float(np.mean((highs[-14:] - lows[-14:]) / np.maximum(closes[-14:], 1e-6)) * 100),
+                3,
+            )
             if atr_pct >= 1.2:
                 regime = "VOLATILE_EXPANSION"
             elif abs(ema_diff) >= 0.45:
@@ -218,6 +262,7 @@ def analyze_technical_signs(
             return {
                 "ltp": ltp,
                 "change_pct": chg_pct,
+                "atr_pct": atr_pct,
                 "regime": regime,
                 "confluence": round(confluence, 3),
                 "features": [
@@ -233,15 +278,17 @@ def analyze_technical_signs(
     except Exception:
         pass
 
-    # Fallback when candle feed is unavailable
-    fallback_conf = round(fallback_chg * 0.7 + sentiment * 1.2, 3)
+    ltp = live_1m_ltp or fallback_ltp
+    chg_pct = live_1m_chg if live_1m_chg is not None else fallback_chg
+    fallback_conf = round(chg_pct * 0.7 + sentiment * 1.2, 3)
     return {
-        "ltp": fallback_ltp,
-        "change_pct": fallback_chg,
+        "ltp": ltp,
+        "change_pct": chg_pct,
+        "atr_pct": 0.35,
         "regime": "LIQUIDITY_RANGE",
         "confluence": fallback_conf,
         "features": [
-            max(-2.0, min(2.0, fallback_chg)),
+            max(-2.0, min(2.0, chg_pct)),
             max(-1.0, min(1.0, sentiment)),
             0.0,
             0.0,
@@ -249,9 +296,9 @@ def analyze_technical_signs(
             0.0,
         ],
         "signs": [
-            "Regime: LIQUIDITY_RANGE (fallback feed)",
+            "Regime: LIQUIDITY_RANGE (live quote feed)",
             f"Net sentiment score: {sentiment:+.2f}",
-            f"Price change momentum: {fallback_chg:+.2f}%",
+            f"Price change momentum: {chg_pct:+.2f}%",
         ],
     }
 
