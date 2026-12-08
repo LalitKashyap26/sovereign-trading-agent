@@ -154,18 +154,37 @@ def _get_live_1m_spot(yf_ticker: str) -> tuple[float | None, float | None]:
     return None, None
 
 
-def analyze_technical_signs(
-    symbol: str, yf_ticker: str, fallback_ltp: float, fallback_chg: float, sentiment: float
-) -> Dict:
-    """Computes Liquidity, Demand/Supply, RSI/EMA/VWAP signs & syncs live 1m spot price."""
-    live_1m_ltp, live_1m_chg = _get_live_1m_spot(yf_ticker)
-
+def _get_candles_for_signs(yf_ticker: str):
+    """Tries 1h candles first, then falls back to 5d/15m history so signs stay populated."""
     try:
         df = yf.download(yf_ticker, period="10d", interval="1h", progress=False)
         if df is not None and not df.empty and len(df) >= 20:
             if hasattr(df.columns, "nlevels") and df.columns.nlevels > 1:
                 df.columns = df.columns.get_level_values(0)
+            return df
+    except Exception:
+        pass
 
+    try:
+        tk = yf.Ticker(yf_ticker)
+        hist = tk.history(period="5d", interval="15m")
+        if hist is not None and not hist.empty and len(hist) >= 20:
+            return hist
+    except Exception:
+        pass
+
+    return None
+
+
+def analyze_technical_signs(
+    symbol: str, yf_ticker: str, fallback_ltp: float, fallback_chg: float, sentiment: float
+) -> Dict:
+    """Computes Liquidity, Demand/Supply, RSI/EMA/VWAP signs & syncs live 1m spot price."""
+    live_1m_ltp, live_1m_chg = _get_live_1m_spot(yf_ticker)
+    df = _get_candles_for_signs(yf_ticker)
+
+    if df is not None:
+        try:
             closes = df["Close"].astype(float).dropna().values
             highs = df["High"].astype(float).dropna().values
             lows = df["Low"].astype(float).dropna().values
@@ -187,25 +206,21 @@ def analyze_technical_signs(
                 else (round(((ltp - prev_c) / prev_c) * 100, 2) if prev_c else fallback_chg)
             )
 
-            # EMA 9 & EMA 21
             ema9 = float(np.mean(closes[-9:]))
             ema21 = float(np.mean(closes[-21:]))
             ema_diff = round(((ema9 - ema21) / max(ema21, 1e-6)) * 100, 3)
 
-            # RSI 14
             deltas = np.diff(closes[-15:])
             gains = np.mean(np.maximum(deltas, 0.0))
             losses = np.mean(np.maximum(-deltas, 0.0))
             rs = gains / max(losses, 1e-6)
             rsi = round(100.0 - (100.0 / (1.0 + rs)), 1)
 
-            # VWAP proxy (rolling 20 bars)
             typical = (highs[-20:] + lows[-20:] + closes[-20:]) / 3.0
             v_slice = np.maximum(vols[-20:], 1.0)
             vwap = float(np.sum(typical * v_slice) / np.sum(v_slice))
             vwap_diff = round(((ltp - vwap) / max(vwap, 1e-6)) * 100, 3)
 
-            # Liquidity sign
             recent_low = float(np.min(lows[-11:-1]))
             recent_high = float(np.max(highs[-11:-1]))
             vol_avg = float(np.mean(vols[-20:-1])) if n > 20 else float(np.mean(vols))
@@ -220,7 +235,6 @@ def analyze_technical_signs(
                 liquidity_bias = -0.75
                 liquidity_note = f"Buy-side liquidity sweep above {round(recent_high, 2)} with rejection ({vol_ratio}x vol)"
 
-            # Demand & Supply sign
             range_high = float(np.max(highs[-21:-1]))
             range_low = float(np.min(lows[-21:-1]))
             ds_bias = 0.0
@@ -275,8 +289,8 @@ def analyze_technical_signs(
                 ],
                 "signs": signs,
             }
-    except Exception:
-        pass
+        except Exception:
+            pass
 
     ltp = live_1m_ltp or fallback_ltp
     chg_pct = live_1m_chg if live_1m_chg is not None else fallback_chg
