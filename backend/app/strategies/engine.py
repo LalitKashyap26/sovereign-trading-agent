@@ -5,6 +5,7 @@ from app.core.database import signals_col
 from app.market.net_intelligence import (
     analyze_technical_signs,
     discover_dynamic_market_items,
+    fetch_nse_option_chain,
 )
 from app.ai_engine.sovereign_model import sovereign_learner
 
@@ -43,8 +44,14 @@ def _estimate_realistic_option_premium(
     time_value = spot * base_time_pct * vol_factor
     return round(max(10.0, intrinsic + time_value), 2)
 
+
 def _build_levels(
-    strategy: str, symbol: str, spot: float, direction: str, atr_pct: float = 0.35
+    strategy: str,
+    symbol: str,
+    spot: float,
+    direction: str,
+    atr_pct: float = 0.35,
+    nse_strikes: Optional[Dict[str, float]] = None,
 ) -> Tuple[str, Optional[str], float, float, float, float, float, str]:
     if direction == "NEUTRAL":
         entry = round(spot if strategy in ("swing", "longterm") else max(25.0, spot * 0.0025), 2)
@@ -60,7 +67,12 @@ def _build_levels(
         action = "BUY CE" if is_bull else "BUY PE"
         strike_label = f"{symbol} {strike_num} {opt_type}"
 
-        entry = _estimate_realistic_option_premium(spot, strike_num, opt_type, strategy, atr_pct)
+        live_opt_ltp = (nse_strikes or {}).get(strike_label)
+        if live_opt_ltp and live_opt_ltp > 0:
+            entry = round(float(live_opt_ltp), 2)
+        else:
+            entry = _estimate_realistic_option_premium(spot, strike_num, opt_type, strategy, atr_pct)
+
         sl_p = 0.15 if strategy == "scalping" else 0.18
         t1_p = 0.25 if strategy == "scalping" else 0.35
         t2_p = 0.42 if strategy == "scalping" else 0.60
@@ -93,6 +105,12 @@ async def run_dynamic_signal_cycle(persist: bool = True) -> List[Dict]:
     market_items = await discover_dynamic_market_items()
     output: List[Dict] = []
 
+    nse_oc_map: Dict[str, Dict] = {}
+    for idx_sym in ("NIFTY", "BANKNIFTY"):
+        oc = await fetch_nse_option_chain(idx_sym)
+        if oc:
+            nse_oc_map[idx_sym] = oc
+
     tech_cache: Dict[str, Dict] = {}
     for m in market_items:
         sym = m["symbol"]
@@ -110,8 +128,9 @@ async def run_dynamic_signal_cycle(persist: bool = True) -> List[Dict]:
             yf_tk = m.get("yf_ticker") or (
                 f"^{sym}" if m["asset_type"] == "index" else f"{sym}.NS"
             )
+            nse_spot = nse_oc_map.get(sym, {}).get("spot")
             tech_cache[sym] = analyze_technical_signs(
-                sym, yf_tk, fb_ltp, fb_chg, m["news_sentiment"]
+                sym, yf_tk, fb_ltp, fb_chg, m["news_sentiment"], nse_spot_override=nse_spot
             )
 
     for strategy in STRATEGIES:
@@ -130,8 +149,9 @@ async def run_dynamic_signal_cycle(persist: bool = True) -> List[Dict]:
             forward_sign = signs[2] if len(signs) > 2 else f"Regime {regime}"
 
             direction, conf = sovereign_learner.predict_signal_decision(features, confluence)
+            strike_ltps = nse_oc_map.get(sym, {}).get("strikes")
             action, strike, entry, exit_zone, sl, t1, t2, rr = _build_levels(
-                strategy, sym, ltp, direction, atr_pct
+                strategy, sym, ltp, direction, atr_pct, nse_strikes=strike_ltps
             )
 
             factors = [
