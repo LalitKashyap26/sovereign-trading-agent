@@ -38,11 +38,10 @@ def _estimate_realistic_option_premium(
 ) -> float:
     """Computes realistic option premium from intrinsic value + ATR-scaled time value."""
     intrinsic = max(0.0, spot - strike_num) if opt_type == "CE" else max(0.0, strike_num - spot)
-    vol_factor = max(0.25, min(1.2, atr_pct)) / 0.35
-    base_time_pct = 0.0018 if strategy == "scalping" else 0.0034
+    vol_factor = max(0.2, min(1.0, atr_pct)) / 0.35
+    base_time_pct = 0.0012 if strategy == "scalping" else 0.0022
     time_value = spot * base_time_pct * vol_factor
-    return round(max(12.0, intrinsic + time_value), 2)
-
+    return round(max(10.0, intrinsic + time_value), 2)
 
 def _build_levels(
     strategy: str, symbol: str, spot: float, direction: str, atr_pct: float = 0.35
