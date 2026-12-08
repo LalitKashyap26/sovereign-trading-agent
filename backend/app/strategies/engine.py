@@ -33,11 +33,22 @@ def _hash_fallback_spot(symbol: str, sentiment: float) -> Tuple[float, float]:
     return ltp, change_pct
 
 
+def _estimate_realistic_option_premium(
+    spot: float, strike_num: int, opt_type: str, strategy: str, atr_pct: float
+) -> float:
+    """Computes realistic option premium from intrinsic value + ATR-scaled time value."""
+    intrinsic = max(0.0, spot - strike_num) if opt_type == "CE" else max(0.0, strike_num - spot)
+    vol_factor = max(0.25, min(1.2, atr_pct)) / 0.35
+    base_time_pct = 0.0018 if strategy == "scalping" else 0.0034
+    time_value = spot * base_time_pct * vol_factor
+    return round(max(12.0, intrinsic + time_value), 2)
+
+
 def _build_levels(
-    strategy: str, symbol: str, spot: float, direction: str
+    strategy: str, symbol: str, spot: float, direction: str, atr_pct: float = 0.35
 ) -> Tuple[str, Optional[str], float, float, float, float, float, str]:
     if direction == "NEUTRAL":
-        entry = round(spot if strategy in ("swing", "longterm") else max(25.0, spot * 0.005), 2)
+        entry = round(spot if strategy in ("swing", "longterm") else max(25.0, spot * 0.0025), 2)
         return "WAIT", None, entry, entry, entry, entry, entry, "0:0"
 
     is_bull = direction == "BULLISH"
@@ -50,7 +61,7 @@ def _build_levels(
         action = "BUY CE" if is_bull else "BUY PE"
         strike_label = f"{symbol} {strike_num} {opt_type}"
 
-        entry = round(max(25.0, spot * (0.004 if strategy == "scalping" else 0.0075)), 2)
+        entry = _estimate_realistic_option_premium(spot, strike_num, opt_type, strategy, atr_pct)
         sl_p = 0.15 if strategy == "scalping" else 0.18
         t1_p = 0.25 if strategy == "scalping" else 0.35
         t2_p = 0.42 if strategy == "scalping" else 0.60
@@ -110,6 +121,7 @@ async def run_dynamic_signal_cycle(persist: bool = True) -> List[Dict]:
             tech = tech_cache[sym]
             ltp = tech["ltp"]
             change_pct = tech["change_pct"]
+            atr_pct = float(tech.get("atr_pct", 0.35))
             regime = tech["regime"]
             confluence = tech["confluence"]
             features = tech["features"]
@@ -120,7 +132,7 @@ async def run_dynamic_signal_cycle(persist: bool = True) -> List[Dict]:
 
             direction, conf = sovereign_learner.predict_signal_decision(features, confluence)
             action, strike, entry, exit_zone, sl, t1, t2, rr = _build_levels(
-                strategy, sym, ltp, direction
+                strategy, sym, ltp, direction, atr_pct
             )
 
             factors = [
