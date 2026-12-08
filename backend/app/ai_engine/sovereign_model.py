@@ -9,28 +9,29 @@ from app.core.database import signals_col, learning_col, model_state_col
 
 MODEL_PATH = os.path.join(settings.MODEL_DIR, "sovereign_sgd.pkl")
 FEATURE_DIM = 6
+BASELINE_VERSION = "sovereign-v2"
 
 
 class SovereignLearner:
-    """Self-learning local classifier persisted both locally (.pkl) and in MongoDB."""
+    """Self-learning local classifier aligned with technical confluence & forward/immediate signs."""
 
     def __init__(self) -> None:
         os.makedirs(settings.MODEL_DIR, exist_ok=True)
-        self.version = "sovereign-v1"
+        self.version = BASELINE_VERSION
         self.model = self._load_or_init_local()
         self._mongo_synced = False
 
     def _default_classifier(self) -> SGDClassifier:
         clf = SGDClassifier(loss="log_loss", random_state=42)
         X_init = np.array([
-            [0.8, 0.5, 0.4, 0.3, 0.6, 0.3],
-            [-0.7, -0.4, -0.4, -0.3, -0.6, -0.3],
-            [0.5, 0.2, 0.2, 0.2, 0.4, 0.2],
-            [-0.5, -0.2, -0.2, -0.2, -0.4, -0.2],
-            [1.1, 0.7, 0.6, 0.4, 0.8, 0.5],
-            [-1.1, -0.7, -0.6, -0.4, -0.8, -0.5],
+            [1.2, 0.6, 0.5, 0.35, 0.8, 0.5],
+            [0.8, 0.4, 0.3, 0.20, 0.5, 0.3],
+            [0.5, 0.2, 0.15, 0.10, 0.3, 0.15],
+            [-0.5, -0.2, -0.15, -0.10, -0.3, -0.15],
+            [-0.8, -0.4, -0.3, -0.20, -0.5, -0.3],
+            [-1.2, -0.6, -0.5, -0.35, -0.8, -0.5],
         ])
-        y_init = np.array([1, 0, 1, 0, 1, 0])
+        y_init = np.array([1, 1, 1, 0, 0, 0])
         clf.partial_fit(X_init, y_init, classes=np.array([0, 1]))
         return clf
 
@@ -40,13 +41,19 @@ class SovereignLearner:
                 with open(MODEL_PATH, "rb") as f:
                     data = pickle.load(f)
                     clf = data.get("model")
-                    if clf is not None and getattr(clf, "n_features_in_", FEATURE_DIM) == FEATURE_DIM:
-                        self.version = data.get("version", "sovereign-v1")
+                    ver = data.get("version", "")
+                    if (
+                        clf is not None
+                        and getattr(clf, "n_features_in_", FEATURE_DIM) == FEATURE_DIM
+                        and ver != "sovereign-v1"
+                    ):
+                        self.version = ver or BASELINE_VERSION
                         return clf
             except Exception:
                 pass
 
         clf = self._default_classifier()
+        self.version = BASELINE_VERSION
         self._save_local(clf)
         return clf
 
@@ -62,19 +69,29 @@ class SovereignLearner:
         try:
             doc = await model_state_col.find_one({"_id": "active_model"})
             if not doc:
+                await self._save_mongo()
                 return
+
+            ver = str(doc.get("version", ""))
+            # Reset legacy v1 reverse-trained state once
+            if ver == "sovereign-v1":
+                self.model = self._default_classifier()
+                self.version = BASELINE_VERSION
+                self._save_local(self.model)
+                await self._save_mongo()
+                return
+
             coef = doc.get("coef")
             intercept = doc.get("intercept")
             classes = doc.get("classes", [0, 1])
-            ver = doc.get("version")
-            if coef and intercept is not None:
+            if coef and intercept is not None and len(coef[0]) == FEATURE_DIM:
                 clf = self._default_classifier()
                 clf.classes_ = np.array(classes, dtype=int)
                 clf.coef_ = np.array(coef, dtype=float)
                 clf.intercept_ = np.array(intercept, dtype=float)
                 self.model = clf
                 if ver:
-                    self.version = str(ver)
+                    self.version = ver
                 self._save_local(self.model)
         except Exception:
             pass
@@ -100,7 +117,7 @@ class SovereignLearner:
     def predict_signal_decision(
         self, features: List[float], confluence: float
     ) -> Tuple[str, int]:
-        """Returns ('BULLISH' | 'BEARISH' | 'NEUTRAL', confidence_pct)."""
+        """Returns ('BULLISH' | 'BEARISH' | 'NEUTRAL', confidence_pct) aligned with signs."""
         x = np.array([features[:FEATURE_DIM]], dtype=float)
         try:
             probs = self.model.predict_proba(x)[0]
@@ -108,13 +125,26 @@ class SovereignLearner:
         except Exception:
             bull_prob = 0.5 + max(-0.35, min(0.35, confluence * 0.1))
 
-        if abs(confluence) < 0.85 and 0.38 <= bull_prob <= 0.62:
+        # Strong sign confluence overrides stale model drift
+        if confluence >= 1.2:
+            direction = "BULLISH"
+            base_conf = max(bull_prob, 0.58)
+            conf = int(max(62, min(95, round((base_conf + min(0.22, confluence * 0.05)) * 100))))
+            return direction, conf
+
+        if confluence <= -1.2:
+            direction = "BEARISH"
+            bear_prob = max(1.0 - bull_prob, 0.58)
+            conf = int(max(62, min(95, round((bear_prob + min(0.22, abs(confluence) * 0.05)) * 100))))
+            return direction, conf
+
+        if abs(confluence) < 0.85 and 0.40 <= bull_prob <= 0.60:
             return "NEUTRAL", int(max(50, min(65, round(50 + abs(confluence) * 8))))
 
         direction = "BULLISH" if (bull_prob + confluence * 0.08) >= 0.5 else "BEARISH"
         raw_conf = bull_prob if direction == "BULLISH" else (1.0 - bull_prob)
-        sign_boost = min(0.18, abs(confluence) * 0.04)
-        confidence = int(max(55, min(96, round((raw_conf + sign_boost) * 100))))
+        sign_boost = min(0.16, abs(confluence) * 0.04)
+        confidence = int(max(55, min(92, round((raw_conf + sign_boost) * 100))))
         return direction, confidence
 
     def build_sovereign_reason(
@@ -127,28 +157,29 @@ class SovereignLearner:
         confidence: int,
         regime: str,
         confluence: float,
+        immediate_sign: str,
+        forward_sign: str,
         signs: List[str],
         headlines: List[str],
     ) -> str:
         target_label = strike if strike else symbol
         top_news = headlines[0] if headlines else "Net market feed monitored"
-        sign_summary = " | ".join(signs[1:3]) if len(signs) >= 3 else ", ".join(signs)
 
         if action == "WAIT":
             return (
                 f"Agent ne {target_label} ({strategy}) par abhi WAIT ka decision liya hai kyunki "
-                f"market regime {regime} mein clear directional sign (confluence {confluence:+.2f}) nahi bana. "
-                f"Signs: {sign_summary}. Net cue: {top_news}."
+                f"{regime} regime mein direction clear nahi hai (confluence {confluence:+.2f}). "
+                f"Immediate sign: {immediate_sign} | Forward view: {forward_sign}. Net cue: {top_news}."
             )
 
         return (
             f"Agent ne {target_label} ({strategy}) par {action} ({direction}, {confidence}% confidence) "
-            f"ka decision {regime} regime aur confluence ({confluence:+.2f}) ke signs dekhkar liya hai. "
-            f"Key signs: {sign_summary}. Net cue: {top_news}."
+            f"ka decision {regime} regime (confluence {confluence:+.2f}) ke signs dekhkar liya hai. "
+            f"Turant sign: {immediate_sign} | Aage ka sign: {forward_sign}. Net cue: {top_news}."
         )
 
     async def learn_from_stored_signals(self) -> Dict:
-        """Learns from stored signal features & outcomes, then persists to disk and MongoDB."""
+        """Learns from stored signal features & real directional outcomes, persisting to disk & MongoDB."""
         await self.sync_from_mongo_if_needed()
         docs = await signals_col.find({}).to_list(length=500)
         if not docs:
@@ -167,13 +198,20 @@ class SovereignLearner:
 
             chg = float(d.get("change_pct", 0.0))
             action = str(d.get("action", "WAIT"))
+            if action == "WAIT":
+                continue
+
+            # Reward aligned directional movement; penalize opposite movement
             if "PE" in action or action == "SELL":
-                label = 1 if chg < 0 else 0
+                label = 1 if chg <= 0 else 0
             else:
                 label = 1 if chg >= 0 else 0
 
             X_batch.append(row)
             y_batch.append(label)
+
+        if not X_batch:
+            return {"trained_samples": 0, "version": self.version}
 
         self.model.partial_fit(np.array(X_batch, dtype=float), np.array(y_batch, dtype=int))
         self.version = f"sovereign-v{int(datetime.utcnow().timestamp()) % 10000}"
