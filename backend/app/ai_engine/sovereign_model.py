@@ -9,12 +9,12 @@ from app.core.database import signals_col, learning_col, model_state_col
 
 MODEL_PATH = os.path.join(settings.MODEL_DIR, "sovereign_sgd.pkl")
 FEATURE_DIM = 6
-BASELINE_VERSION = "sovereign-v3"
-STALE_VERSIONS = {"sovereign-v1", "sovereign-v3054"}
+BASELINE_VERSION = "sovereign-v4"
+STALE_VERSIONS = {"sovereign-v1", "sovereign-v2", "sovereign-v3", "sovereign-v3054", "sovereign-v2440"}
 
 
 class SovereignLearner:
-    """Self-learning local classifier strictly aligned with technical confluence & market signs."""
+    """Self-learning local classifier aligned with technical signs, regimes & strict WAIT filters."""
 
     def __init__(self) -> None:
         os.makedirs(settings.MODEL_DIR, exist_ok=True)
@@ -42,6 +42,16 @@ class SovereignLearner:
         self._save_local(clf)
         return clf
 
+    def _is_stale_version(self, ver: str) -> bool:
+        if not ver or ver in STALE_VERSIONS:
+            return True
+        if ver.startswith("sovereign-v"):
+            suffix = ver.replace("sovereign-v", "", 1)
+            # Reset older timestamp-style v1000-v4999 states once so fresh v4 baseline runs cleanly
+            if suffix.isdigit() and int(suffix) < 5000:
+                return True
+        return False
+
     def _load_or_init_local(self) -> SGDClassifier:
         if os.path.exists(MODEL_PATH):
             try:
@@ -52,9 +62,9 @@ class SovereignLearner:
                     if (
                         clf is not None
                         and getattr(clf, "n_features_in_", FEATURE_DIM) == FEATURE_DIM
-                        and ver not in STALE_VERSIONS
+                        and not self._is_stale_version(ver)
                     ):
-                        self.version = ver or BASELINE_VERSION
+                        self.version = ver
                         return clf
             except Exception:
                 pass
@@ -77,7 +87,7 @@ class SovereignLearner:
                 return
 
             ver = str(doc.get("version", ""))
-            if ver in STALE_VERSIONS:
+            if self._is_stale_version(ver):
                 self.model = self._reset_to_clean_baseline()
                 await self._save_mongo()
                 return
@@ -91,8 +101,7 @@ class SovereignLearner:
                 clf.coef_ = np.array(coef, dtype=float)
                 clf.intercept_ = np.array(intercept, dtype=float)
                 self.model = clf
-                if ver:
-                    self.version = ver
+                self.version = ver
                 self._save_local(self.model)
         except Exception:
             pass
@@ -116,9 +125,17 @@ class SovereignLearner:
             pass
 
     def predict_signal_decision(
-        self, features: List[float], confluence: float
+        self,
+        features: List[float],
+        confluence: float,
+        has_full_candles: bool = True,
     ) -> Tuple[str, int]:
-        """Returns ('BULLISH' | 'BEARISH' | 'NEUTRAL', confidence_pct) strictly aligned with signs."""
+        """Returns ('BULLISH' | 'BEARISH' | 'NEUTRAL', confidence_pct) with strict WAIT filtering."""
+        # Without full candle indicators (EMA/RSI/VWAP/Liquidity/DS), require stronger confluence
+        min_req_confluence = 0.65 if has_full_candles else 0.90
+        if abs(confluence) < min_req_confluence:
+            return "NEUTRAL", int(max(50, min(64, round(52 + abs(confluence) * 10))))
+
         x = np.array([features[:FEATURE_DIM]], dtype=float)
         try:
             probs = self.model.predict_proba(x)[0]
@@ -126,26 +143,16 @@ class SovereignLearner:
         except Exception:
             bull_prob = 0.5 + max(-0.35, min(0.35, confluence * 0.1))
 
-        # Strictly align direction with positive/negative sign confluence
-        if confluence >= 0.65:
+        if confluence >= min_req_confluence:
             direction = "BULLISH"
             base_conf = max(bull_prob, 0.56)
             conf = int(max(60, min(95, round((base_conf + min(0.24, confluence * 0.05)) * 100))))
             return direction, conf
 
-        if confluence <= -0.65:
-            direction = "BEARISH"
-            bear_prob = max(1.0 - bull_prob, 0.56)
-            conf = int(max(60, min(95, round((bear_prob + min(0.24, abs(confluence) * 0.05)) * 100))))
-            return direction, conf
-
-        if abs(confluence) < 0.45 and 0.42 <= bull_prob <= 0.58:
-            return "NEUTRAL", int(max(50, min(65, round(50 + abs(confluence) * 10))))
-
-        direction = "BULLISH" if confluence >= 0 else "BEARISH"
-        raw_conf = bull_prob if direction == "BULLISH" else (1.0 - bull_prob)
-        confidence = int(max(56, min(88, round((max(raw_conf, 0.54) + abs(confluence) * 0.08) * 100))))
-        return direction, confidence
+        direction = "BEARISH"
+        bear_prob = max(1.0 - bull_prob, 0.56)
+        conf = int(max(60, min(95, round((bear_prob + min(0.24, abs(confluence) * 0.05)) * 100))))
+        return direction, conf
 
     def build_sovereign_reason(
         self,
@@ -168,7 +175,7 @@ class SovereignLearner:
         if action == "WAIT":
             return (
                 f"Agent ne {target_label} ({strategy}) par abhi WAIT ka decision liya hai kyunki "
-                f"{regime} regime mein direction clear nahi hai (confluence {confluence:+.2f}). "
+                f"{regime} regime mein strong clear sign nahi bana (confluence {confluence:+.2f}). "
                 f"Immediate sign: {immediate_sign} | Forward view: {forward_sign}. Net cue: {top_news}."
             )
 
