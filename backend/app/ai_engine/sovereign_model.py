@@ -42,16 +42,6 @@ class SovereignLearner:
         self._save_local(clf)
         return clf
 
-    def _is_stale_version(self, ver: str) -> bool:
-        if not ver or ver in STALE_VERSIONS:
-            return True
-        if ver.startswith("sovereign-v"):
-            suffix = ver.replace("sovereign-v", "", 1)
-            # Reset older timestamp-style v1000-v4999 states once so fresh v4 baseline runs cleanly
-            if suffix.isdigit() and int(suffix) < 5000:
-                return True
-        return False
-
     def _load_or_init_local(self) -> SGDClassifier:
         if os.path.exists(MODEL_PATH):
             try:
@@ -62,9 +52,9 @@ class SovereignLearner:
                     if (
                         clf is not None
                         and getattr(clf, "n_features_in_", FEATURE_DIM) == FEATURE_DIM
-                        and not self._is_stale_version(ver)
+                        and ver not in STALE_VERSIONS
                     ):
-                        self.version = ver
+                        self.version = ver or BASELINE_VERSION
                         return clf
             except Exception:
                 pass
@@ -87,7 +77,7 @@ class SovereignLearner:
                 return
 
             ver = str(doc.get("version", ""))
-            if self._is_stale_version(ver):
+            if ver in STALE_VERSIONS:
                 self.model = self._reset_to_clean_baseline()
                 await self._save_mongo()
                 return
@@ -101,7 +91,8 @@ class SovereignLearner:
                 clf.coef_ = np.array(coef, dtype=float)
                 clf.intercept_ = np.array(intercept, dtype=float)
                 self.model = clf
-                self.version = ver
+                if ver:
+                    self.version = ver
                 self._save_local(self.model)
         except Exception:
             pass
@@ -131,7 +122,6 @@ class SovereignLearner:
         has_full_candles: bool = True,
     ) -> Tuple[str, int]:
         """Returns ('BULLISH' | 'BEARISH' | 'NEUTRAL', confidence_pct) with strict WAIT filtering."""
-        # Without full candle indicators (EMA/RSI/VWAP/Liquidity/DS), require stronger confluence
         min_req_confluence = 0.65 if has_full_candles else 0.90
         if abs(confluence) < min_req_confluence:
             return "NEUTRAL", int(max(50, min(64, round(52 + abs(confluence) * 10))))
