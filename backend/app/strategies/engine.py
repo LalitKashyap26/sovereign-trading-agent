@@ -53,15 +53,20 @@ def _build_levels(
     atr_pct: float = 0.35,
     nse_strikes: Optional[Dict[str, float]] = None,
 ) -> Tuple[str, Optional[str], float, float, float, float, float, str]:
-    if direction == "NEUTRAL":
-        entry = round(spot if strategy in ("swing", "longterm") else max(25.0, spot * 0.0025), 2)
-        return "WAIT", None, entry, entry, entry, entry, entry, "0:0"
-
-    is_bull = direction == "BULLISH"
-
     if strategy in ("scalping", "intraday"):
         step = INDEX_STEP.get(symbol, max(5, int(round(spot * 0.01 / 5) * 5)))
         atm = int(round(spot / step) * step)
+    else:
+        atm = None
+
+    if direction == "NEUTRAL":
+        watch_strike = f"{symbol} {atm} CE/PE" if atm is not None else None
+        return "WAIT", watch_strike, 0.0, 0.0, 0.0, 0.0, 0.0, "0:0"
+
+    is_bull = direction == "BULLISH"
+
+    if strategy in ("scalping", "intraday") and atm is not None:
+        step = INDEX_STEP.get(symbol, max(5, int(round(spot * 0.01 / 5) * 5)))
         strike_num = atm - step if is_bull else atm + step
         opt_type = "CE" if is_bull else "PE"
         action = "BUY CE" if is_bull else "BUY PE"
@@ -148,7 +153,11 @@ async def run_dynamic_signal_cycle(persist: bool = True) -> List[Dict]:
             immediate_sign = signs[1] if len(signs) > 1 else f"Move {change_pct:+.2f}%"
             forward_sign = signs[2] if len(signs) > 2 else f"Regime {regime}"
 
-            direction, conf = sovereign_learner.predict_signal_decision(features, confluence)
+            has_full_candles = not any("(live quote feed)" in s for s in signs)
+            direction, conf = sovereign_learner.predict_signal_decision(
+                features, confluence, has_full_candles=has_full_candles
+            )
+
             strike_ltps = nse_oc_map.get(sym, {}).get("strikes")
             action, strike, entry, exit_zone, sl, t1, t2, rr = _build_levels(
                 strategy, sym, ltp, direction, atr_pct, nse_strikes=strike_ltps
